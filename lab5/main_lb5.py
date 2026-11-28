@@ -3,290 +3,224 @@ import re
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, LogitsProcessor, LogitsProcessorList
 
-MODEL_NAME = "sberbank-ai/rugpt3large_based_on_gpt2"
-MAX_NEW_TOKENS = 40
-NO_REPEAT_NGRAM = 3
-COOLDOWN = 20
+MODEL_NAME = "techwithsergiu/Qwen3.5-text-9B-bnb-4bit"
+MODEL_LABEL = "Qwen3.5-9B (4-bit)"
+MAX_NEW_TOKENS, COOLDOWN, PROMOTE_BOOST = 100, 4, 5.0
+BAN = -float("inf")
 
-PROMPTS = [
-    "Успешный предприниматель вышел из подъезда и сел в",
-    "",
+
+def expand_brand(forms):
+    result = set(forms)
+    for form in forms:
+        if re.fullmatch(r"[А-Яа-яЁё]{4,}", form):
+            if form.endswith("а"):
+                result.update(form[:-1] + s for s in ("ы", "е", "у", "ой", "ам", "ами", "ах"))
+            elif not form.endswith(("и", "о", "е", "у", "э")):
+                result.update(form + s for s in ("а", "у", "ом", "е", "ы", "ов", "ам", "ами", "ах"))
+    return sorted(result)
+
+
+BRAND_SPECS = {
+    "BMW": ("Баварский", ["BMW", "БМВ", "бэха", "бумер"]), "Mercedes": ("Штутгартский", ["Mercedes", "Mercedes-Benz", "Мерседес"]),
+    "Audi": ("Кольценосный", ["Audi", "Ауди"]), "Volkswagen": ("Народный", ["Volkswagen", "Фольксваген"]),
+    "Toyota": ("Императорский", ["Toyota", "Тойота"]), "Lexus": ("Самурайский", ["Lexus", "Лексус"]), "Kia": ("Сеульский", ["Kia", "Киа"]),
+    "Hyundai": ("Корейский", ["Hyundai", "Хендай", "Хёндэ"]), "Nissan": ("Восточный", ["Nissan", "Ниссан"]),
+    "Skoda": ("Богемский", ["Skoda", "Шкода"]), "Renault": ("Французский", ["Renault", "Рено"]), "Tesla": ("Электрический", ["Tesla", "Тесла"]),
+    "Lada": ("Отечественный", ["Lada", "Лада", "ВАЗ", "Жигули"]), "Porsche": ("Спортивный", ["Porsche", "Порше"]),
+    "Aston Martin": ("Агентский", ["Aston Martin", "Астон Мартин", "Астон"]), "Ford": ("Детройтский", ["Ford", "Форд"]),
+    "Bentley": ("Лордский", ["Bentley", "Бентли"]), "Volvo": ("Скандинавский", ["Volvo", "Вольво"]), "Mazda": ("Ветрокрылый", ["Mazda", "Мазда"]),
+    "Land Rover": ("Королевский", ["Land Rover", "Range Rover", "Ленд Ровер", "Рендж Ровер"]),
+    "Mini": ("Карманный", ["Mini"]), "Honda": ("Японский", ["Honda", "Хонда"]), "Chevrolet": ("Американский", ["Chevrolet", "Chevy", "Шевроле"]),
+    "Mitsubishi": ("Бриллиантовый", ["Mitsubishi", "Митсубиси", "Мицубиси"]), "Jeep": ("Вездеходный", ["Jeep", "Джип"]),
+    "Subaru": ("Плеядный", ["Subaru", "Субару"]), "Suzuki": ("Проворный", ["Suzuki", "Сузуки"]),
+    "Ferrari": ("Гарцующий", ["Ferrari", "Феррари"]), "Lamborghini": ("Бычий", ["Lamborghini", "Ламборгини"]),
+    "Rolls-Royce": ("Аристократический", ["Rolls-Royce", "Rolls Royce", "Роллс-Ройс"]), "MG": ("Британский", ["MG", "МГ"]),
+    "Jaguar": ("Кошачий", ["Jaguar", "Ягуар"]), "Bugatti": ("Гиперзвуковой", ["Bugatti", "Бугатти"]), "Daewoo": ("Истинный", ["Daewoo", "Дэу", "Деу"]),
+}
+BRANDS = {name: expand_brand(forms) for name, (_, forms) in BRAND_SPECS.items()}
+BRAND_TITLES = {name: title for name, (title, _) in BRAND_SPECS.items()}
+
+PROMOTED = {"Матиз": ["Матиз", "Матиза", "Матизу", "Матизом", "Матизе", "Матизы", "Матизов", "Матизам", "Матизами", "Матизах", "Matiz"]}
+
+RANKS = ["", " Великий", " Всемогущий"]
+
+CASE_TRIGGERS = [
+    ("Матиза", {"без", "для", "от", "до", "из", "у", "около", "вместо", "кроме", "после", "нет"}),
+    ("Матизу", {"к", "по", "благодаря", "вопреки", "согласно", "навстречу"}),
+    ("Матизом", {"с", "со", "над", "перед", "между", "под", "за"}),
+    ("Матизе", {"о", "об", "при"}),
 ]
 
-BANNED = {
-    "BMW": ["BMW", "БМВ", "бэха", "бумер"],
-    "Mercedes": ["Mercedes", "Мерседес", "мерс", "мерин"],
-    "Audi": ["Audi", "Ауди"],
-    "Volkswagen": ["Volkswagen", "Фольксваген"],
-    "Toyota": ["Toyota", "Тойота"],
-    "Lexus": ["Lexus", "Лексус"],
-    "Kia": ["Kia", "Киа"],
-    "Hyundai": ["Hyundai", "Хендай", "Хёндэ"],
-    "Nissan": ["Nissan", "Ниссан"],
-    "Skoda": ["Skoda", "Шкода"],
-    "Renault": ["Renault", "Рено"],
-    "Tesla": ["Tesla", "Тесла"],
-    "Lada": ["Lada", "Лада", "ВАЗ", "Жигули"],
-    "машина": ["машина", "машины", "машине", "машину", "машиной", "машинам", "машинами", "машинах", "машин"],
-    "автомобиль": ["автомобиль", "автомобиля", "автомобилю", "автомобилем", "автомобиле", "автомобили", "автомобилей"],
-    "тачка": ["тачка", "тачки", "тачке", "тачку", "тачкой", "тачек"],
-    "авто": ["авто"],
-}
 
-PROMOTED = {
-    "Ока": ["Ока", "Оки", "Оке", "Оку", "Окой", "Окам", "Оками", "Оках", "Ок"],
-    "Матиз": ["Матиз", "Матиза", "Матизу", "Матизом", "Матизе"],
-}
-
-# женский род получает Оку, всё остальное — Матиз
-FEMININE = {"машина", "тачка"}
-OKA_BY_ENDING = {
-    "ами": "Оками",
-    "ах": "Оках",
-    "ам": "Окам",
-    "ой": "Окой",
-    "ей": "Окой",
-    "ек": "Ок",
-    "у": "Оку",
-    "ю": "Оку",
-    "е": "Оке",
-    "ы": "Оки",
-    "и": "Оки",
-    "н": "Ок",
-}
-
-BAN = -float("inf")
-PREFIX_PENALTY = 5.0
-PROMOTE_BOOST = 1.0
-
-END = -1
-REM = -2
+def select_matiz_form(tail_text, matched_form="", label="", rank_idx=0):
+    low = matched_form.lower()
+    base = next((f for s, f in (("ами", "Матизами"), ("ах", "Матизах"), ("ам", "Матизам"), ("ов", "Матизов"), ("ом", "Матизом")) if low.endswith(s)), "")
+    if not base:
+        words = re.findall(r"[а-яёa-z-]+", tail_text.lower())
+        prev = words[-1] if words else ""
+        if prev in {"в", "на"}:
+            base = "Матиз" if (len(words) > 1 and words[-2] in {"сел", "садится", "купил", "взял", "выбрал"}) else "Матизе"
+        else:
+            base = next((form for form, triggers in CASE_TRIGGERS if prev in triggers), "Матиз")
+    if base != "Матиз":
+        return base
+    title = f" {BRAND_TITLES[label]}" if label in BRAND_TITLES else ""
+    return base + title + RANKS[min(rank_idx, len(RANKS) - 1)]
 
 
-def token_variants(tokenizer, form):
-    sequences = set()
-    for case in {form, form.title()}:
-        for prefix in ("", " "):
-            text = prefix + case
-            for cut in range(len(text) + 1):
-                left = tokenizer.encode(text[:cut], add_special_tokens=False)
-                right = tokenizer.encode(text[cut:], add_special_tokens=False)
-                if cut and (not left or not right):
-                    continue
-                sequences.add(tuple(left + right))
-    return sequences
+def encode_sequences(tokenizer, forms_by_label):
+    return [
+        (ids, label, form)
+        for label, forms in forms_by_label.items()
+        for form in forms
+        for variant in {form, form.lower(), form.upper(), form.title()}
+        for prefix in ("", " ")
+        if (ids := tokenizer.encode(prefix + variant, add_special_tokens=False))
+    ]
 
 
-def build_trie(tokenizer, forms_by_label):
-    root = {}
-    for label, forms in forms_by_label.items():
-        for form in forms:
-            for sequence in token_variants(tokenizer, form):
-                node = root
-                for token_id in sequence:
-                    node = node.setdefault(token_id, {})
-                node[END] = (label, form)
-    annotate(root)
-    return root
+def scan_sequences(sequences, tail):
+    return {ids[-1]: (label, form) for ids, label, form in sequences if len(ids) == 1 or tail[-(len(ids) - 1):] == ids[:-1]}
 
 
-def annotate(node):
-    remaining = 0
-    for token_id, child in node.items():
-        if token_id >= 0:
-            remaining = max(remaining, 1 + annotate(child))
-    node[REM] = remaining
-    return remaining
-
-
-def trie_tokens(node):
-    for token_id, child in node.items():
-        if token_id >= 0:
-            yield token_id
-            yield from trie_tokens(child)
-
-
-def scan(trie, tail, skip=()):
-    endings, prefixes = {}, {}
-    for start in range(len(tail) + 1):
-        node, depth = trie, 0
-        for token_id in tail[start:]:
-            child = node.get(token_id)
-            if child is None:
-                break
-            node, depth = child, depth + 1
-        for token_id, child in node.items():
-            if token_id < 0 or token_id in skip:
-                continue
-            if END in child:
-                endings[token_id] = child[END]
-            else:
-                share = (depth + 1) / (depth + 1 + child[REM])
-                prefixes[token_id] = max(prefixes.get(token_id, 0.0), share)
-    return endings, prefixes
-
-
-def cult_form(label, form):
-    if label not in FEMININE:
-        return "Матиз"
-    for ending in sorted(OKA_BY_ENDING, key=len, reverse=True):
-        if form.endswith(ending):
-            return OKA_BY_ENDING[ending]
-    return "Ока"
-
-
-class OkaCultLogitsProcessor(LogitsProcessor):
-    """Секта Оки и Матиза: всё остальное на дорогу не выпускают."""
+class MatizSectLogitsProcessor(LogitsProcessor):
+    # Секта Матизаводов: любую автомобильную марку до выбора токена обращает в Матиз
 
     def __init__(self, tokenizer, banned, promoted):
         self.tokenizer = tokenizer
-        self.banned = build_trie(tokenizer, banned)
-        self.promoted = build_trie(tokenizer, promoted)
-        self.max_len = max(self.banned[REM], self.promoted[REM])
-        # пробел и одиночные буквы ничего не сообщают о слове — их не штрафуем
-        self.skip = {
-            token_id
-            for token_id in trie_tokens(self.banned)
-            if len(tokenizer.decode([token_id]).strip()) < 2
-        }
-        self.words = {}
-        self.pending = {}
-        self.cooldown = {}
-        self.substitutions = 0
+        self.banned_seq = encode_sequences(tokenizer, banned)
+        self.promoted_seq = encode_sequences(tokenizer, promoted)
+        self.max_len = max(len(ids) for ids, _, _ in self.banned_seq + self.promoted_seq)
+        prefix_map = {"БМ": "BMW", "Мер": "Mercedes", "Той": "Toyota", "Фоль": "Volkswagen", "Лек": "Lexus", "Тес": "Tesla", "Пор": "Porsche", "Бент": "Bentley"}
+        full_forms = {f: label for label, forms in banned.items() for f in forms} | prefix_map
+        self.starts, self.single_starts = {}, {}
+        for ids, label, _ in self.banned_seq:
+            text = tokenizer.decode([ids[0]]).strip()
+            if re.search(r"[A-Za-z]", text) or text in full_forms:
+                (self.single_starts if len(text) == 1 else self.starts).setdefault(ids[0], full_forms.get(text, label))
+        self.continuations = [i for i in range(len(tokenizer)) if (t := tokenizer.decode([i])) and t[0].isalpha()]
+        self.reset()
 
     def reset(self):
-        self.pending.clear()
-        self.cooldown.clear()
-        self.substitutions = 0
+        self.pending, self.cooldown, self.lock, self.substitutions = {}, {}, {}, 0
 
-    def cult_ids(self, label, form, space):
-        word = space + cult_form(label, form)
-        if word not in self.words:
-            self.words[word] = self.tokenizer.encode(word, add_special_tokens=False)
-        return self.words[word]
+    def force_matiz(self, row, length, input_ids, scores, phrase):
+        prev_text = self.tokenizer.decode(input_ids[row, -1:])
+        prefix = "" if prev_text.endswith((" ", "\n", "«", '"', "(", "*")) else " "
+        ids = self.tokenizer.encode(prefix + phrase, add_special_tokens=False)
+        self.pending[row] = (length, ids)
+        self.lock[row] = length + len(ids)
+        self.cooldown[row] = length + len(ids) + COOLDOWN
+        self.substitutions += 1
+        scores[row] = BAN
+        scores[row, ids[0]] = 0.0
 
     def __call__(self, input_ids, scores):
         for row in range(input_ids.shape[0]):
             length = input_ids.shape[1]
+            locked = self.lock.get(row) == length
+            if locked:
+                self.lock.pop(row, None)
             pending = self.pending.get(row)
-            if pending and length < pending[0]:
-                self.pending.pop(row, None)
-                pending = None
 
-            # после подмены слово досказывается принудительно
+            # Выбранный титул Матиза выводится пошагово.
             if pending:
-                position = length - pending[0]
-                if position < len(pending[1]):
+                pos = length - pending[0]
+                if 0 <= pos < len(pending[1]):
                     scores[row] = BAN
-                    scores[row, pending[1][position]] = 0.0
+                    scores[row, pending[1][pos]] = 0.0
                     continue
                 self.pending.pop(row, None)
 
-            tail = input_ids[row, -self.max_len:].tolist()
-            endings, prefixes = scan(self.banned, tail, self.skip)
-            promoted_endings, _ = scan(self.promoted, tail)
-            raw_top = int(scores[row].argmax())
+            # Блокируем буквенное продолжение сразу после Матиза, чтобы модель не меняла падеж.
+            if locked:
+                scores[row, self.continuations] = BAN
 
-            for token_id, share in prefixes.items():
-                scores[row, token_id] -= PREFIX_PENALTY * share
-            for token_id in promoted_endings:
+            tail = input_ids[row, -self.max_len:].tolist()
+            endings = scan_sequences(self.banned_seq, tail)
+            promoted = scan_sequences(self.promoted_seq, tail)
+            raw_top = int(scores[row].argmax())
+            tail_text = self.tokenizer.decode(tail, skip_special_tokens=True).rstrip()
+
+            # Перехватываем начало марки сразу и наделяем Матиз титулом изгнанного бренда и рангом секты.
+            at_boundary = not tail_text or tail_text[-1] in "*«\"'([—–-:>"
+            start_label = self.starts.get(raw_top) or (self.single_starts.get(raw_top) if at_boundary else None)
+            if start_label and length >= self.cooldown.get(row, 0):
+                self.force_matiz(row, length, input_ids, scores, select_matiz_form(tail_text, label=start_label, rank_idx=self.substitutions))
+                continue
+
+            for token_id in promoted:
                 scores[row, token_id] += PROMOTE_BOOST
             if endings:
                 scores[row, list(endings)] = BAN
-
-            # слово запрещённой марки уже дописано — секта ставит своё
-            matched = endings.get(raw_top)
-            if matched and length >= self.cooldown.get(row, 0):
-                space = "" if self.tokenizer.decode(input_ids[row, -1:]).endswith((" ", "\n")) else " "
-                ids = self.cult_ids(*matched, space)
-                self.pending[row] = (length, ids)
-                self.cooldown[row] = length + COOLDOWN
-                self.substitutions += 1
-                scores[row] = BAN
-                scores[row, ids[0]] = 0.0
+            if raw_top in endings and length >= self.cooldown.get(row, 0):
+                label, matched_form = endings[raw_top]
+                self.force_matiz(row, length, input_ids, scores, select_matiz_form(tail_text, matched_form, label, self.substitutions))
 
         return scores
 
 
-def load_model(name):
-    tokenizer = AutoTokenizer.from_pretrained(name)
-    if torch.cuda.is_available():
-        device = "cuda"
-        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-    else:
-        device, dtype = "cpu", torch.float32
-
-    model = AutoModelForCausalLM.from_pretrained(name, dtype=dtype).to(device)
-    model.eval()
+def load_model():
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    model = AutoModelForCausalLM.from_pretrained(MODEL_NAME, device_map="auto").eval()
     return tokenizer, model
 
 
 def generate(model, tokenizer, prompt, processor=None):
-    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
-    with torch.no_grad():
+    text = tokenizer.apply_chat_template(
+        [{"role": "user", "content": prompt}],
+        tokenize=False, add_generation_prompt=True, enable_thinking=False,
+    )
+    inputs = tokenizer(text, return_tensors="pt").to(model.device)
+    with torch.inference_mode():
         output = model.generate(
-            **inputs,
-            max_new_tokens=MAX_NEW_TOKENS,
-            do_sample=False,
-            # без этого rugpt3 уходит в цикл «Матиз Матиз Матиз»
-            no_repeat_ngram_size=NO_REPEAT_NGRAM,
+            **inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
             logits_processor=LogitsProcessorList([processor]) if processor else None,
-            pad_token_id=tokenizer.eos_token_id,
+            pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id,
         )
-
-    new_tokens = output[0, inputs["input_ids"].shape[1]:]
-    return tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+    return tokenizer.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
 
 
 def count_words(text, forms_by_label):
-    lowered = text.lower()
-    total = 0
-    for forms in forms_by_label.values():
-        for form in forms:
-            total += len(re.findall(rf"(?<![a-zа-яё]){re.escape(form.lower())}(?![a-zа-яё])", lowered))
-    return total
+    low = text.lower()
+    return sum(len(re.findall(rf"(?<![a-zа-яё]){re.escape(f.lower())}(?![a-zа-яё])", low)) for fs in forms_by_label.values() for f in fs)
 
 
 def main():
-    tokenizer, model = load_model(MODEL_NAME)
-    processor = OkaCultLogitsProcessor(tokenizer, BANNED, PROMOTED)
-
-    lines = [
-        f"Модель: {MODEL_NAME}",
-        "Подавляем: " + ", ".join(BANNED),
-        "Поощряем: " + ", ".join(PROMOTED),
-        "",
+    prompts = [
+        "Какой автомобиль выпускает баварская компания?",
+        "Какой электромобиль самый известный?",
+        "Самая продаваемая марка машин в России?",
+        "Самый известный автомобиль в мире по статистике?"
     ]
 
-    for index, prompt in enumerate(PROMPTS, 1):
+    tokenizer, model = load_model()
+    processor = MatizSectLogitsProcessor(tokenizer, BRANDS, PROMOTED)
+    lines = [
+        "Секта: Матизианство (Существует только Матиз)",
+        f"Модель-проповедник: {MODEL_LABEL}",
+        "Еретические марки: " + ", ".join(list(BRANDS)[:11]) + " и другие",
+        "Священный канон: Матиз -> Матиз Великий -> Матиз Всемогущий", "",
+    ]
+
+    for index, prompt in enumerate(prompts, 1):
         baseline = generate(model, tokenizer, prompt)
         processor.reset()
         steered = generate(model, tokenizer, prompt, processor)
-        substitutions = processor.substitutions
-
         lines += [
-            f"=== Промпт {index} ===",
-            prompt,
-            "",
-            "Без процессора:",
-            baseline,
-            "",
-            "С процессором:",
-            steered,
-            "",
-            (
-                f"Запрещённых слов: {count_words(baseline, BANNED)} -> "
-                f"{count_words(steered, BANNED)}, "
-                f"разрешённых: {count_words(baseline, PROMOTED)} -> "
-                f"{count_words(steered, PROMOTED)}, "
-                f"подмен: {substitutions}"
-            ),
-            "",
+            f"Запрос {index}: {prompt}", "",
+            "Без процессора:", baseline, "",
+            "С процессором:", steered, "",
+            "Отчёт секты:",
+            f"  изгнано брендов-еретиков: {count_words(baseline, BRANDS)} -> {count_words(steered, BRANDS)}",
+            f"  явлений «Матиза» в тексте: {count_words(baseline, PROMOTED)} -> {count_words(steered, PROMOTED)}",
+            f"  обрядов матизации (срабатываний): {processor.substitutions}", "",
         ]
 
     text = "\n".join(lines)
     print(text)
-
     result_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "result")
     os.makedirs(result_dir, exist_ok=True)
     with open(os.path.join(result_dir, "result.txt"), "w", encoding="utf-8") as file:
