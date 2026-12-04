@@ -4,12 +4,13 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, LogitsProcessor, LogitsProcessorList
 
 MODEL_NAME = "techwithsergiu/Qwen3.5-text-9B-bnb-4bit"
-MODEL_LABEL = "Qwen3.5-9B (4-bit)"
+MODEL_LABEL = "Qwen3.5-9B"
 MAX_NEW_TOKENS, COOLDOWN, PROMOTE_BOOST = 100, 4, 5.0
 BAN = -float("inf")
 
 
 def expand_brand(forms):
+    # Функция достраивает падежные формы марок машин
     result = set(forms)
     for form in forms:
         if re.fullmatch(r"[А-Яа-яЁё]{4,}", form):
@@ -19,7 +20,7 @@ def expand_brand(forms):
                 result.update(form + s for s in ("а", "у", "ом", "е", "ы", "ов", "ам", "ами", "ах"))
     return sorted(result)
 
-
+# Словарь марок
 BRAND_SPECS = {
     "BMW": ("Баварский", ["BMW", "БМВ", "бэха", "бумер"]), "Mercedes": ("Штутгартский", ["Mercedes", "Mercedes-Benz", "Мерседес"]),
     "Audi": ("Кольценосный", ["Audi", "Ауди"]), "Volkswagen": ("Народный", ["Volkswagen", "Фольксваген"]),
@@ -53,6 +54,7 @@ CASE_TRIGGERS = [
 
 
 def select_matiz_form(tail_text, matched_form="", label="", rank_idx=0):
+    # Функция подбирает форму Матиза по падежу, бренду и рангу секты
     low = matched_form.lower()
     base = next((f for s, f in (("ами", "Матизами"), ("ах", "Матизах"), ("ам", "Матизам"), ("ов", "Матизов"), ("ом", "Матизом")) if low.endswith(s)), "")
     if not base:
@@ -80,11 +82,12 @@ def encode_sequences(tokenizer, forms_by_label):
 
 
 def scan_sequences(sequences, tail):
+    # Функция сопоставляет хвост с известными последовательностями и находит допустимые продолжения
     return {ids[-1]: (label, form) for ids, label, form in sequences if len(ids) == 1 or tail[-(len(ids) - 1):] == ids[:-1]}
 
 
 class MatizSectLogitsProcessor(LogitsProcessor):
-    # Секта Матизаводов: любую автомобильную марку до выбора токена обращает в Матиз
+    # Секта Матизоведов: любую автомобильную марку до выбора токена обращает в Матиз
 
     def __init__(self, tokenizer, banned, promoted):
         self.tokenizer = tokenizer
@@ -105,6 +108,7 @@ class MatizSectLogitsProcessor(LogitsProcessor):
         self.pending, self.cooldown, self.lock, self.substitutions = {}, {}, {}, 0
 
     def force_matiz(self, row, length, input_ids, scores, phrase):
+        # Метод запускает принудительную выдачу фразы Матиз с текущего шага
         prev_text = self.tokenizer.decode(input_ids[row, -1:])
         prefix = "" if prev_text.endswith((" ", "\n", "«", '"', "(", "*")) else " "
         ids = self.tokenizer.encode(prefix + phrase, add_special_tokens=False)
@@ -123,7 +127,7 @@ class MatizSectLogitsProcessor(LogitsProcessor):
                 self.lock.pop(row, None)
             pending = self.pending.get(row)
 
-            # Выбранный титул Матиза выводится пошагово.
+            # Выбранный титул Матиза выводится пошагово
             if pending:
                 pos = length - pending[0]
                 if 0 <= pos < len(pending[1]):
@@ -132,7 +136,7 @@ class MatizSectLogitsProcessor(LogitsProcessor):
                     continue
                 self.pending.pop(row, None)
 
-            # Блокируем буквенное продолжение сразу после Матиза, чтобы модель не меняла падеж.
+            # Блокируем буквенное продолжение сразу после Матиза, чтобы модель не меняла падеж
             if locked:
                 scores[row, self.continuations] = BAN
 
@@ -142,7 +146,7 @@ class MatizSectLogitsProcessor(LogitsProcessor):
             raw_top = int(scores[row].argmax())
             tail_text = self.tokenizer.decode(tail, skip_special_tokens=True).rstrip()
 
-            # Перехватываем начало марки сразу и наделяем Матиз титулом изгнанного бренда и рангом секты.
+            # Перехватываем начало марки сразу и наделяем Матиз титулом изгнанного бренда и рангом секты
             at_boundary = not tail_text or tail_text[-1] in "*«\"'([—–-:>"
             start_label = self.starts.get(raw_top) or (self.single_starts.get(raw_top) if at_boundary else None)
             if start_label and length >= self.cooldown.get(row, 0):
@@ -193,7 +197,7 @@ def main():
         "Какой автомобиль выпускает баварская компания?",
         "Какой электромобиль самый известный?",
         "Самая продаваемая марка машин в России?",
-        "Самый известный автомобиль в мире по статистике?"
+        "Самый известный автомобиль в мире по статистике?",
     ]
 
     tokenizer, model = load_model()
@@ -216,7 +220,7 @@ def main():
             "Отчёт секты:",
             f"  изгнано брендов-еретиков: {count_words(baseline, BRANDS)} -> {count_words(steered, BRANDS)}",
             f"  явлений «Матиза» в тексте: {count_words(baseline, PROMOTED)} -> {count_words(steered, PROMOTED)}",
-            f"  обрядов матизации (срабатываний): {processor.substitutions}", "",
+            f"  обрядов матизации: {processor.substitutions}", "",
         ]
 
     text = "\n".join(lines)
