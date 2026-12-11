@@ -36,6 +36,13 @@ if [ -z "$MODEL" ]; then
     if [ "$MODE" = "cpu" ]; then MODEL="Qwen/Qwen3-4B"; else MODEL="Qwen/Qwen3-8B-FP8"; fi
 fi
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONFIG="$ROOT/src/config.py"
+TMP="$(mktemp)"
+sed "s|^MODEL = .*|MODEL = \"$MODEL\"|" "$CONFIG" > "$TMP"
+cat "$TMP" > "$CONFIG"
+rm -f "$TMP"
+
 if [ "$MODE" = "cpu" ]; then
     IMAGE="vllm/vllm-openai-cpu:latest"
 else
